@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""
+KIAssistenz für Demenzerkrankte
+Praktikum Mikroelektronik (E2613) – SoSe 2026
+HTW Saar – Gruppe 1
+"""
+
+import tkinter as tk
+from tkinter import font as tkfont
+from tkinter import simpledialog, messagebox
+from PIL import Image, ImageTk, ImageDraw, ImageFont
+import threading
+import os
+import datetime
+import random
+
+# ── Kamera-Backend ──────────────────────────────────────────
+CAMERA_BACKEND = None
+try:
+    from picamera2 import Picamera2
+    CAMERA_BACKEND = "picamera2"
+except ImportError:
+    pass
+if CAMERA_BACKEND is None:
+    try:
+        import cv2
+        CAMERA_BACKEND = "opencv"
+    except ImportError:
+        pass
+
+# ── Gesichtserkennung ───────────────────────────────────────
+RECOGNITION_AVAILABLE = False
+try:
+    import face_recognition
+    import numpy as np
+    RECOGNITION_AVAILABLE = True
+except ImportError:
+    pass
+
+# ── Objekterkennung (YOLO) ──────────────────────────────────
+YOLO_AVAILABLE = False
+try:
+    from ultralytics import YOLO
+    YOLO_AVAILABLE = True
+except ImportError:
+    pass
+
+
+class State:
+    SLEEP = "SLEEP"
+    READY = "READY"
+    CAPTURING = "CAPTURING"
+    RESULT = "RESULT"
+    SAVE_CHOOSE = "SAVE_CHOOSE"
+
+SLEEP_TIMEOUT_MS = 30_000
+
+
+# ════════════════════════════════════════════════════════════
+#  FARB-MANAGER
+# ════════════════════════════════════════════════════════════
+class ColorManager:
+    def __init__(self):
+        self.class_colors = {}
+        self.base_colors = [
+            "#00ff00", "#0088ff", "#ff00ff", "#ffaa00", 
+            "#00ffff", "#ff3333", "#ff0088", "#a000ff"
+        ]
+
+    def get_color(self, name):
+        if name not in self.class_colors:
+            if len(self.class_colors) < len(self.base_colors):
+                self.class_colors[name] = self.base_colors[len(self.class_colors)]
+            else:
+                self.class_colors[name] = "#%06x" % random.randint(0, 0xFFFFFF)
+        return self.class_colors[name]
+
+color_manager = ColorManager()
+
+
+# ════════════════════════════════════════════════════════════
+#  KAMERA
+# ════════════════════════════════════════════════════════════
+class KameraManager:
+    def __init__(self):
+        self.camera = None
+
+    def start(self):
+        if CAMERA_BACKEND == "picamera2":
+            self.camera = Picamera2()
+            config = self.camera.create_preview_configuration(
+                main={"size": (1920, 1080), "format": "RGB888"}
+            )
+            self.camera.configure(config)
+            self.camera.start()
+        elif CAMERA_BACKEND == "opencv":
+            self.camera = cv2.VideoCapture(0)
+            self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+            self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+
+    def capture_frame(self):
+        if CAMERA_BACKEND == "picamera2" and self.camera:
+            array = self.camera.capture_array()
+            array = array[:, :, ::-1].copy()
+            return Image.fromarray(array)
+        elif CAMERA_BACKEND == "opencv" and self.camera:
+            ret, frame = self.camera.read()
+            if ret:
+                return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        return Image.new("RGB", (1920, 1080), (60, 60, 60))
+
+    def stop(self):
+        if CAMERA_BACKEND == "picamera2" and self.camera:
+            self.camera.stop()
+        elif CAMERA_BACKEND == "opencv" and self.camera:
+            self.camera.release()
+
+
+# ════════════════════════════════════════════════════════════
+#  GESICHTSERKENNUNG
+# ════════════════════════════════════════════════════════════
+class Erkennung:
+    def __init__(self, bekannte_ordner="bekannte_personen"):
+        self.bekannte_namen = []
+        self.bekannte_encodings = []
+        self.bekannte_ordner = bekannte_ordner
+        if RECOGNITION_AVAILABLE:
+            self._lade_bekannte_personen()
+
+    def _lade_bekannte_personen(self):
+        self.bekannte_namen = []
+        self.bekannte_encodings = []
+        if not os.path.isdir(self.bekannte_ordner):
+            os.makedirs(self.bekannte_ordner, exist_ok=True)
+            return
+
+        bild_endungen = (".jpg", ".jpeg", ".png", ".bmp")
+        personen_encodings = {}
+
+        for eintrag in sorted(os.listdir(self.bekannte_ordner)):
+            pfad = os.path.join(self.bekannte_ordner, eintrag)
+            if os.path.isdir(pfad):
+                name = eintrag
+                bilder = [os.path.join(pfad, f) for f in os.listdir(pfad) if f.lower().endswith(bild_endungen)]
+                for bild_pfad in bilder:
+                    self._encoding_laden(bild_pfad, name, personen_encodings)
+
+        for name, enc_liste in personen_encodings.items():
+            self.bekannte_encodings.append(np.mean(enc_liste, axis=0))
+            self.bekannte_namen.append(name)
+
+    def _encoding_laden(self, bild_pfad, name, personen_dict):
+        try:
+            bild = face_recognition.load_image_file(bild_pfad)
+            encodings = face_recognition.face_encodings(bild)
+            if encodings:
+                personen_dict.setdefault(name, []).append(encodings[0])
+        except Exception:
+            pass
+
+    def erkenne(self, pil_image):
+        if not RECOGNITION_AVAILABLE:
+            return []
+        frame = np.array(pil_image)
+        locations = face_recognition.face_locations(frame)
+        encodings = face_recognition.face_encodings(frame, locations)
+        ergebnisse = []
+        for encoding, location in zip(encodings, locations):
+            if self.bekannte_encodings:
+                distances = face_recognition.face_distance(self.bekannte_encodings, encoding)
+                min_idx = np.argmin(distances)
+                name = self.bekannte_namen[min_idx] if distances[min_idx] < 0.5 else "Unbekannt"
+            else:
+                name = "Unbekannt"
+            farbe = color_manager.get_color(name)
+            ergebnisse.append((name, location, farbe))
+        return ergebnisse
+
+
+# ════════════════════════════════════════════════════════════
+#  OBJEKTERKENNUNG
+# ════════════════════════════════════════════════════════════
+class Objekterkennung:
+    def __init__(self, model_path="yolo11n.pt", konfidenz=0.5):
+        self.model = None
+        self.konfidenz = konfidenz
+        if YOLO_AVAILABLE:
+            try:
+                self.model = YOLO(model_path)
+            except Exception:
+                pass
+
+    def erkenne(self, pil_image):
+        if self.model is None:
+            return []
+        results = self.model(pil_image, verbose=False)
+        gefunden = []
+        for r in results:
+            for box in r.boxes:
+                if float(box.conf[0]) < self.konfidenz:
+                    continue
+                cls_id = int(box.cls[0])
+                name_en = self.model.names[cls_id]
+                if name_en == "person":
+                    continue
+                farbe = color_manager.get_color(name_en)
+                gefunden.append((name_en, box.xyxy[0].tolist(), farbe))
+        return gefunden
+
+
+# ════════════════════════════════════════════════════════════
+#  HAUPT-APP
+# ════════════════════════════════════════════════════════════
+class KIAssistenzApp:
+
+    BG_COLOR = "#1a1a2e"
+    BTN_COLOR = "#0066ff"
+    BTN_PRESSED = "#0044cc"
+    SLEEP_COLOR = "#000000"
+    NAME_COLOR = "#00ccff"
+    TEXT_COLOR = "#ffffff"
+    RESULT_BG = "#16213e"
+    PERSON_BTN_COLOR = "#22aa55"
+    OBJEKT_BTN_COLOR = "#aa5522"
+
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("KIAssistenz")
+        self.root.configure(bg=self.BG_COLOR)
+        self.root.attributes("-fullscreen", True)
+        self.root.bind("<Escape>", lambda e: self.beenden())
+
+        # Komponenten
+        self.kamera = KameraManager()
+        self.erkennung = Erkennung()
+        self.objekt_erkennung = Objekterkennung()
+
+        # Zustand & Daten
+        self.state = State.SLEEP
+        self._sleep_timer_id = None
+        self._preview_job = None
+        self._click_pending = None
+        
+        self._raw_uncut_image = None
+        self._last_capture = None
+        self._detected_faces = []
+        self._last_unrecognized = False
+
+        self.result_font = tkfont.Font(family="Helvetica", size=28, weight="bold")
+
+        self._ui_erstellen()
+        self.kamera.start()
+
+        self._enter_sleep()
+
+    def _ui_erstellen(self):
+        # Titel oben (zentriert, ohne Akku-Anzeige)
+        tk.Label(
+            self.root, text="KIAssistenz",
+            font=tkfont.Font(family="Helvetica", size=22, weight="bold"),
+            bg=self.BG_COLOR, fg=self.TEXT_COLOR
+        ).pack(pady=(10, 5))
+
+        # Kamera-Anzeige
+        self.video_frame = tk.Label(self.root, bg="#000000")
+        self.video_frame.pack(pady=5)
+
+        self.result_text_frame = tk.Frame(self.root, bg=self.RESULT_BG, padx=20, pady=15)
+        self.result_text_frame.pack(pady=5, fill="x", padx=20)
+        
+        self.status_label = tk.Label(
+            self.result_text_frame, text="",
+            font=self.result_font, bg=self.RESULT_BG, fg=self.NAME_COLOR,
+            wraplength=700, justify="center"
+        )
+        self.status_label.pack()
+
+        self.hint_label = tk.Label(
+            self.root, text="", font=tkfont.Font(family="Helvetica", size=14),
+            bg=self.BG_COLOR, fg=self.TEXT_COLOR
+        )
+        self.hint_label.pack(pady=2)
+
+        self.main_btn_frame = tk.Frame(self.root, bg=self.BG_COLOR)
+        self.main_btn_frame.pack(pady=10, expand=True) 
+
+        btn_size = 220 
+        self.btn_canvas = tk.Canvas(
+            self.main_btn_frame, width=btn_size + 20, height=btn_size + 20,
+            bg=self.BG_COLOR, highlightthickness=0
+        )
+        self.btn_canvas.pack(anchor="center") 
+
+        cx, cy = (btn_size + 20) // 2, (btn_size + 20) // 2
+        r = btn_size // 2
+        
+        self.btn_canvas.create_oval(cx - r + 4, cy - r + 4, cx + r + 4, cy + r + 4, fill="#000033", outline="")
+        self.btn_circle = self.btn_canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill=self.BTN_COLOR, outline="#3388ff", width=4)
+        self.btn_canvas.create_oval(cx - 35, cy - 35, cx + 35, cy + 35, fill="", outline="white", width=4)
+        self.btn_canvas.create_oval(cx - 14, cy - 14, cx + 14, cy + 14, fill="white", outline="")
+
+        self.btn_canvas.bind("<Button-1>", self._on_button_pressed)
+        self.btn_canvas.bind("<ButtonRelease-1>", self._on_button_released)
+        self.btn_canvas.bind("<Double-Button-1>", self._on_double_click)
+
+        self.save_btn_frame = tk.Frame(self.root, bg=self.BG_COLOR)
+        button_font = tkfont.Font(family="Helvetica", size=18, weight="bold")
+        
+        self.btn_person = tk.Button(self.save_btn_frame, text="👤 Als Person", font=button_font, bg=self.PERSON_BTN_COLOR, fg="white", relief="flat", command=self._save_as_person)
+        self.btn_person.pack(side="left", padx=10)
+
+        self.btn_objekt = tk.Button(self.save_btn_frame, text="📦 Als Objekt", font=button_font, bg=self.OBJEKT_BTN_COLOR, fg="white", relief="flat", command=self._save_as_object)
+        self.btn_objekt.pack(side="left", padx=10)
+
+        self.btn_cancel = tk.Button(self.save_btn_frame, text="✕", font=button_font, bg="#666666", fg="white", relief="flat", command=self._wake_up)
+        self.btn_cancel.pack(side="left", padx=10)
+
+        tk.Button(
+            self.root, text="✕ Beenden", command=self.beenden,
+            bg="#333333", fg="white", font=("Helvetica", 10), relief="flat", padx=10, pady=3
+        ).pack(side="bottom", anchor="se", padx=10, pady=5)
+
+    # ── Eingabe-Handling ────────────────────────────────────
+    def _on_button_pressed(self, event=None):
+        self.btn_canvas.itemconfig(self.btn_circle, fill=self.BTN_PRESSED)
+        if self._click_pending is not None:
+            self.root.after_cancel(self._click_pending)
+        self._click_pending = self.root.after(350, self._handle_single_click)
+
+    def _on_button_released(self, event=None):
+        if self.state == State.SLEEP:
+            self.btn_canvas.itemconfig(self.btn_circle, fill=self.SLEEP_COLOR)
+        else:
+            self.btn_canvas.itemconfig(self.btn_circle, fill=self.BTN_COLOR)
+
+    def _on_double_click(self, event=None):
+        if self._click_pending is not None:
+            self.root.after_cancel(self._click_pending)
+            self._click_pending = None
+        if self.state == State.RESULT and self._last_unrecognized:
+            self._enter_save_choose()
+
+    def _handle_single_click(self):
+        self._click_pending = None
+        if self.state == State.SLEEP:
+            self._wake_up()
+        elif self.state == State.READY:
+            self._capture_and_recognize()
+        elif self.state == State.RESULT:
+            self._wake_up()
+
+    # ── Zustände ────────────────────────────────────────────
+    def _enter_sleep(self):
+        self.state = State.SLEEP
+        self._stop_preview()
+        self._cancel_sleep_timer()
+        schwarz = ImageTk.PhotoImage(Image.new("RGB", (640, 480), (0, 0, 0)))
+        self.video_frame.configure(image=schwarz)
+        self.video_frame.image = schwarz
+        for widget in self.result_text_frame.winfo_children():
+            if widget != self.status_label: widget.destroy()
+        self.status_label.config(text="💤 Tippe den Button zum Aufwecken", fg="#666666")
+        self.hint_label.config(text="")
+        self.btn_canvas.itemconfig(self.btn_circle, fill=self.SLEEP_COLOR)
+
+    def _wake_up(self):
+        self.state = State.READY
+        self._last_unrecognized = False
+        self.save_btn_frame.pack_forget()
+        if not self.main_btn_frame.winfo_ismapped():
+            self.main_btn_frame.pack(pady=10, expand=True)
+        for widget in self.result_text_frame.winfo_children():
+            if widget != self.status_label: widget.destroy()
+        self.status_label.config(text="System bereit – Aufnehmen drücken", fg=self.NAME_COLOR)
+        self.hint_label.config(text="")
+        self.btn_canvas.itemconfig(self.btn_circle, fill=self.BTN_COLOR)
+        self._start_preview()
+        self._restart_sleep_timer()
+
+    def _capture_and_recognize(self):
+        self.state = State.CAPTURING
+        self._cancel_sleep_timer()
+        self._stop_preview()
+        for widget in self.result_text_frame.winfo_children():
+            if widget != self.status_label: widget.destroy()
+        self.status_label.config(text="📸 Analysiere ...", fg=self.TEXT_COLOR)
+        bild = self.kamera.capture_frame()
+        self._raw_uncut_image = bild.copy()
+        threading.Thread(target=self._erkennung_ausfuehren, args=(bild,), daemon=True).start()
+
+    def _erkennung_ausfuehren(self, bild):
+        gesichter_daten = self.erkennung.erkenne(bild)
+        objekt_daten = self.objekt_erkennung.erkenne(bild)
+        self._detected_faces = gesichter_daten
+
+        breite, hoehe = 640, 480
+        skaliertes_bild = bild.resize((breite, hoehe), Image.LANCZOS)
+        scale_x, scale_y = breite / bild.width, hoehe / bild.height
+        draw = ImageDraw.Draw(skaliertes_bild)
+        
+        try:
+            schrift = ImageFont.truetype("DejaVuSans-Bold.ttf", 18)
+        except IOError:
+            schrift = ImageFont.load_default()
+
+        ergebnis_items = []
+        has_unknown = False
+        for name, (top, right, bottom, left), farbe in gesichter_daten:
+            if name == "Unbekannt": has_unknown = True
+            ergebnis_items.append((name, farbe))
+            t, r, b, l = int(top * scale_y), int(right * scale_x), int(bottom * scale_y), int(left * scale_x)
+            draw.rectangle([l, t, r, b], outline=farbe, width=4)
+            draw.text((l + 4, t + 4), name, fill=farbe, font=schrift)
+
+        for name, (xmin, ymin, xmax, ymax), farbe in objekt_daten:
+            ergebnis_items.append((name, farbe))
+            x1, y1, x2, y2 = int(xmin * scale_x), int(ymin * scale_y), int(xmax * scale_x), int(ymax * scale_y)
+            draw.rectangle([x1, y1, x2, y2], outline=farbe, width=4)
+            draw.text((x1 + 4, y1 + 4), name, fill=farbe, font=schrift)
+
+        self._last_capture = skaliertes_bild
+        unrecognized = has_unknown or (len(ergebnis_items) == 0)
+        self.root.after(0, self._enter_result, ergebnis_items, unrecognized, skaliertes_bild)
+
+    def _enter_result(self, ergebnis_items, unrecognized, bemaltest_bild):
+        self.state = State.RESULT
+        self._last_unrecognized = unrecognized
+        photo = ImageTk.PhotoImage(bemaltest_bild)
+        self.video_frame.configure(image=photo)
+        self.video_frame.image = photo
+        self.status_label.config(text="")
+        
+        for widget in self.result_text_frame.winfo_children():
+            if widget != self.status_label: widget.destroy()
+
+        if not ergebnis_items:
+            tk.Label(self.result_text_frame, text="Nichts erkannt", font=self.result_font, bg=self.RESULT_BG, fg="white").pack()
+        else:
+            container_frame = tk.Frame(self.result_text_frame, bg=self.RESULT_BG)
+            container_frame.pack()
+            from collections import Counter
+            counts = Counter([item[0] for item in ergebnis_items])
+            first = True
+            for name, count in counts.items():
+                if not first:
+                    tk.Label(container_frame, text=", ", font=self.result_font, bg=self.RESULT_BG, fg="white").pack(side="left")
+                display_name = f"{count}x {name}" if count > 1 else name
+                tk.Label(container_frame, text=display_name, font=self.result_font, bg=self.RESULT_BG, fg=color_manager.get_color(name)).pack(side="left")
+                first = False
+
+        self.hint_label.config(text="2× tippen zum Speichern · 1× tippen für neue Aufnahme" if unrecognized else "1× tippen für neue Aufnahme")
+        self._restart_sleep_timer()
+
+    def _enter_save_choose(self):
+        self.state = State.SAVE_CHOOSE
+        self._cancel_sleep_timer()
+        for widget in self.result_text_frame.winfo_children():
+            if widget != self.status_label: widget.destroy()
+        self.status_label.config(text="Wo speichern?", fg=self.TEXT_COLOR)
+        self.main_btn_frame.pack_forget()
+        self.save_btn_frame.pack(pady=10)
+
+    def _save_as_person(self):
+        unbekannte_gesichter = [f for f in self._detected_faces if f[0] == "Unbekannt"]
+        if not unbekannte_gesichter:
+            self._wake_up()
+            return
+
+        gespeicherte_anzahl = 0
+        for i, (name, location, farbe) in enumerate(unbekannte_gesichter):
+            top, right, bottom, left = location
+            h, w = self._raw_uncut_image.height, self._raw_uncut_image.width
+            padding = int((bottom - top) * 0.2)
+            y1, y2 = max(0, top - padding), min(h, bottom + padding)
+            x1, x2 = max(0, left - padding), min(w, right + padding)
+
+            face_crop = self._raw_uncut_image.crop((x1, y1, x2, y2))
+            eingabe_name = self._zeige_crop_dialog(face_crop, idx=i+1, gesamt=len(unbekannte_gesichter))
+            
+            if eingabe_name:
+                sicherer_name = "".join(c for c in eingabe_name if c.isalnum() or c in (" ", "_", "-")).strip()
+                if sicherer_name:
+                    ziel_pfad = os.path.join("bekannte_personen", sicherer_name)
+                    os.makedirs(ziel_pfad, exist_ok=True)
+                    face_crop.save(os.path.join(ziel_pfad, f"face_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"))
+                    gespeicherte_anzahl += 1
+
+        if gespeicherte_anzahl > 0:
+            self.erkennung._lade_bekannte_personen()
+            self.status_label.config(text=f"✓ {gespeicherte_anzahl} Person(en) gespeichert", fg="#88ff99")
+        self.save_btn_frame.pack_forget()
+        self.main_btn_frame.pack(pady=10, expand=True) 
+        self.root.after(2500, self._wake_up)
+
+    def _zeige_crop_dialog(self, face_image, idx, gesamt):
+        dialog = tk.Toplevel(self.root)
+        dialog.title(f"Gesicht {idx} von {gesamt}")
+        dialog.geometry("350x450")
+        dialog.configure(bg=self.BG_COLOR)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        preview_img = face_image.resize((180, 180), Image.LANCZOS)
+        img_tk = ImageTk.PhotoImage(preview_img)
+        
+        tk.Label(dialog, text=f"Wer ist diese Person?\n(Gesicht {idx} von {gesamt})", font=("Helvetica", 14, "bold"), bg=self.BG_COLOR, fg="white").pack(pady=15)
+        img_label = tk.Label(dialog, image=img_tk, bg=self.BG_COLOR)
+        img_label.image = img_tk
+        img_label.pack(pady=10)
+
+        entry = tk.Entry(dialog, font=("Helvetica", 16), justify="center", width=20)
+        entry.pack(pady=15)
+        entry.focus_set()
+
+        ergebnis = {"name": None}
+        def speichern():
+            if entry.get().strip():
+                ergebnis["name"] = entry.get().strip()
+                dialog.destroy()
+
+        btn_frame = tk.Frame(dialog, bg=self.BG_COLOR)
+        btn_frame.pack(pady=10, fill="x")
+        tk.Button(btn_frame, text="Überspringen", bg="#666666", fg="white", command=dialog.destroy).pack(side="left", expand=True, padx=10)
+        tk.Button(btn_frame, text="Speichern", bg=self.PERSON_BTN_COLOR, fg="white", command=speichern).pack(side="right", expand=True, padx=10)
+
+        dialog.bind("<Return>", lambda e: speichern())
+        self.root.wait_window(dialog)
+        return ergebnis["name"]
+
+    def _save_as_object(self):
+        self._save_unrecognized("bekannte_objekte", "Objekt", ordner_name=f"Neu_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}")
+
+    def _save_unrecognized(self, ordner, label, ordner_name):
+        if self._last_capture is None:
+            self._wake_up()
+            return
+        ziel_pfad = os.path.join(ordner, ordner_name)
+        os.makedirs(ziel_pfad, exist_ok=True)
+        self._last_capture.save(os.path.join(ziel_pfad, "foto_umrandet.jpg"))
+        self.save_btn_frame.pack_forget()
+        self.main_btn_frame.pack(pady=10, expand=True) 
+        self.status_label.config(text=f"✓ Als {label} gespeichert", fg="#88ff99")
+        self.root.after(2500, self._wake_up)
+
+    def _start_preview(self):
+        self._stop_preview()
+        self._preview_loop()
+
+    def _preview_loop(self):
+        if self.state != State.READY: return
+        frame = self.kamera.capture_frame().resize((640, 480), Image.LANCZOS)
+        photo = ImageTk.PhotoImage(frame)
+        self.video_frame.configure(image=photo)
+        self.video_frame.image = photo
+        self._preview_job = self.root.after(33, self._preview_loop)
+
+    def _stop_preview(self):
+        if self._preview_job is not None:
+            self.root.after_cancel(self._preview_job)
+            self._preview_job = None
+
+    def _restart_sleep_timer(self):
+        self._cancel_sleep_timer()
+        self._sleep_timer_id = self.root.after(SLEEP_TIMEOUT_MS, self._enter_sleep)
+
+    def _cancel_sleep_timer(self):
+        if self._sleep_timer_id is not None:
+            self.root.after_cancel(self._sleep_timer_id)
+            self._sleep_timer_id = None
+
+    def beenden(self):
+        self._cancel_sleep_timer()
+        self._stop_preview()
+        self.kamera.stop()
+        self.root.destroy()
+
+    def starten(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    app = KIAssistenzApp()
+    app.starten()

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=KIAssistenz
+Comment=KI-Assistenz für Demenzerkrankte
+Exec=/usr/bin/python3 /home/projekt/yolo/KIAssistenz.py
+Icon=/home/projekt/yolo/kiassistenz_logo.png
+Terminal=true
+Categories=Utility;
+StartupNotify=false
+Hidden=false
