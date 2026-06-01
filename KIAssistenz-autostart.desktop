@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=KIAssistenz
+Comment=KI-Assistenz für Demenzerkrankte – Autostart nach dem Hochfahren
+Exec=/usr/bin/python3 /home/projekt/yolo/KIAssistenz.py
+Path=/home/projekt/yolo
+Icon=/home/projekt/yolo/kiassistenz_logo.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+Hidden=false
+X-GNOME-Autostart-enabled=true

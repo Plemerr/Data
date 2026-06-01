@@ -11,8 +11,29 @@ from tkinter import simpledialog, messagebox
 from PIL import Image, ImageTk, ImageDraw, ImageFont
 import threading
 import os
+import json
 import datetime
 import random
+import time
+
+# Für Option B: Falls ein I2C-Akku-Board genutzt wird (z.B. SMBus)
+try:
+    import smbus
+    I2C_AVAILABLE = True
+except ImportError:
+    I2C_AVAILABLE = False
+
+# ── Physischer Taster (Arcade-Button ARC BUTTON MC GN an GPIO17) ──
+# Schließer (NO) zwischen GPIO17 und GND, interner Pull-up, kein externer
+# Widerstand. Siehe Projektbericht Abschnitt 5. Läuft das Programm nicht
+# auf einem Raspberry Pi (z.B. Entwicklungsrechner), bleibt der Taster
+# einfach inaktiv und die Bildschirm-Bedienung funktioniert weiter.
+GPIO_AVAILABLE = False
+try:
+    from gpiozero import Button as GPIOButton
+    GPIO_AVAILABLE = True
+except Exception:
+    pass
 
 # ── Kamera-Backend ──────────────────────────────────────────
 CAMERA_BACKEND = None
@@ -52,8 +73,21 @@ class State:
     CAPTURING = "CAPTURING"
     RESULT = "RESULT"
     SAVE_CHOOSE = "SAVE_CHOOSE"
+    LIVE = "LIVE"            # Kontinuierliche Live-Erkennung im Videobild
+
+LIVE_INTERVAL_MS = 50       # Anzeige-Takt der Live-Erkennung (~20 fps)
 
 SLEEP_TIMEOUT_MS = 30_000
+
+# Physischer Taster
+TASTER_PIN = 17           # GPIO17 (BCM-Nummerierung)
+TASTER_BOUNCE_S = 0.08    # Software-Entprellung, vgl. Testskript
+DOUBLE_PRESS_MS = 450     # Zeitfenster für Doppeldruck (= Doppeltipp am Display)
+# Wartezeit bis ein Einzeldruck als Einzeltipp gilt. MUSS >= DOUBLE_PRESS_MS
+# sein, sonst löst der erste Druck die Aufnahme aus, bevor der zweite Druck
+# (für die Live-Erkennung) überhaupt erkannt werden kann.
+SINGLE_CLICK_MS = 450
+TASTER_HOLD_S = 4         # Taster so lange halten → Programm beenden
 
 
 # ════════════════════════════════════════════════════════════
@@ -93,10 +127,50 @@ class KameraManager:
             )
             self.camera.configure(config)
             self.camera.start()
+            self._autofokus_aktivieren()
         elif CAMERA_BACKEND == "opencv":
             self.camera = cv2.VideoCapture(0)
             self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
             self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+            # OpenCV-UVC-Kameras fokussieren i.d.R. selbst automatisch;
+            # Autofokus explizit einschalten, falls unterstützt.
+            try:
+                self.camera.set(cv2.CAP_PROP_AUTOFOCUS, 1)
+            except Exception:
+                pass
+
+    def _autofokus_aktivieren(self):
+        """Aktiviert kontinuierlichen Autofokus – sofern die Kamera einen
+        motorischen Fokus besitzt.
+
+        WICHTIG: Die Raspberry Pi AI Camera (IMX500, Bestell-Nr. SC1174) hat
+        KEINEN Autofokus. Sie hat einen manuell verstellbaren Fokus (20 cm bis
+        unendlich) und muss EINMALIG von Hand am Objektiv scharfgestellt werden.
+        Nur Kameras mit Fokusmotor (z. B. Camera Module 3 / IMX708) unterstützen
+        Software-Autofokus über AfMode."""
+        try:
+            from libcamera import controls
+        except Exception as e:
+            print(f"[Kamera] libcamera nicht verfügbar – kein Autofokus: {e}")
+            return
+
+        verfuegbare = getattr(self.camera, "camera_controls", {}) or {}
+        if "AfMode" not in verfuegbare:
+            print("[Kamera] Diese Kamera hat KEINEN Autofokus "
+                  "(z. B. Pi AI Camera / IMX500). Bitte das Objektiv von Hand "
+                  "scharfstellen – Software-Autofokus ist nicht möglich.")
+            return
+
+        try:
+            self.camera.set_controls({"AfMode": controls.AfModeEnum.Continuous})
+            # Einmalig einen Fokuslauf anstoßen
+            try:
+                self.camera.set_controls({"AfTrigger": controls.AfTriggerEnum.Start})
+            except Exception:
+                pass
+            print("[Kamera] Kontinuierlicher Autofokus aktiviert.")
+        except Exception as e:
+            print(f"[Kamera] Autofokus konnte nicht aktiviert werden: {e}")
 
     def capture_frame(self):
         if CAMERA_BACKEND == "picamera2" and self.camera:
@@ -180,17 +254,39 @@ class Erkennung:
 # ════════════════════════════════════════════════════════════
 #  OBJEKTERKENNUNG
 # ════════════════════════════════════════════════════════════
+# Gemeinsame Datei mit benutzerdefinierten Objekt-Labels
+OBJEKT_LABELS_DATEI = os.path.join("bekannte_objekte", "labels.json")
+
+
 class Objekterkennung:
     def __init__(self, model_path="yolo11n.pt", konfidenz=0.5):
         self.model = None
         self.konfidenz = konfidenz
+        # Zuordnung YOLO-Klasse -> benutzerdefiniertes Label (aus dem Benutzer-Modus)
+        self.labels = {}
+        self._lade_labels()
         if YOLO_AVAILABLE:
             try:
                 self.model = YOLO(model_path)
             except Exception:
                 pass
 
-    def erkenne(self, pil_image):
+    def _lade_labels(self):
+        """Liest die im Benutzer-Modus vergebenen Objekt-Labels ein."""
+        self.labels = {}
+        try:
+            if os.path.isfile(OBJEKT_LABELS_DATEI):
+                with open(OBJEKT_LABELS_DATEI, "r", encoding="utf-8") as f:
+                    daten = json.load(f)
+                if isinstance(daten, dict):
+                    self.labels = {str(k): str(v) for k, v in daten.items()}
+        except Exception:
+            self.labels = {}
+
+    def erkenne(self, pil_image, roh=False):
+        """Erkennt Objekte. Standardmäßig wird – falls vorhanden – das im
+        Benutzer-Modus vergebene Label angezeigt. Mit roh=True werden die
+        ursprünglichen YOLO-Klassennamen zurückgegeben (z.B. zum Benennen)."""
         if self.model is None:
             return []
         results = self.model(pil_image, verbose=False)
@@ -203,8 +299,11 @@ class Objekterkennung:
                 name_en = self.model.names[cls_id]
                 if name_en == "person":
                     continue
-                farbe = color_manager.get_color(name_en)
-                gefunden.append((name_en, box.xyxy[0].tolist(), farbe))
+                # Falls für diese Objektklasse ein eigenes Label vergeben wurde,
+                # dieses anzeigen (z.B. "cell phone" -> "Papas Handy").
+                anzeige_name = name_en if roh else self.labels.get(name_en, name_en)
+                farbe = color_manager.get_color(anzeige_name)
+                gefunden.append((anzeige_name, box.xyxy[0].tolist(), farbe))
         return gefunden
 
 
@@ -246,20 +345,55 @@ class KIAssistenzApp:
         self._detected_faces = []
         self._last_unrecognized = False
 
+        # Physischer Taster
+        self._phys_button = None
+        self._phys_last_press = None   # Zeitpunkt des letzten Drucks (für Doppeldruck)
+
+        # Benutzer-Modus (separates Fenster aus user_mode.py)
+        self._user_mode = None
+
+        # Live-Erkennung
+        self._live_job = None
+        self._live_running = False
+        self._live_busy = False          # läuft gerade eine Erkennung im Thread?
+        self._live_detektionen = None    # (gesichter, objekte, orig_breite, orig_hoehe)
+        self._overlay_font = None
+
         self.result_font = tkfont.Font(family="Helvetica", size=28, weight="bold")
 
         self._ui_erstellen()
         self.kamera.start()
 
+        # Physischen Taster (GPIO17) an die Bedienung anbinden
+        self._taster_einrichten()
+
+        # Starte die permanente Überwachung der Stromversorgung
+        self._pruefe_stromversorgung()
+
         self._enter_sleep()
 
     def _ui_erstellen(self):
-        # Titel oben (zentriert, ohne Akku-Anzeige)
+        # Top Bar für Titel und Batterie-Anzeige nebeneinander
+        self.top_bar = tk.Frame(self.root, bg=self.BG_COLOR)
+        self.top_bar.pack(fill="x", padx=20, pady=(10, 5))
+
+        # Platzhalter links für Symmetrie
+        tk.Label(self.top_bar, text="          ", bg=self.BG_COLOR).pack(side="left")
+
+        # Haupttitel zentriert
         tk.Label(
-            self.root, text="KIAssistenz",
+            self.top_bar, text="KIAssistenz",
             font=tkfont.Font(family="Helvetica", size=22, weight="bold"),
             bg=self.BG_COLOR, fg=self.TEXT_COLOR
-        ).pack(pady=(10, 5))
+        ).pack(side="left", expand=True)
+
+        # 🔌 Strom-Anzeige oben rechts im Eck
+        self.battery_label = tk.Label(
+            self.top_bar, text="🔌 Strom: OK",
+            font=tkfont.Font(family="Helvetica", size=14, weight="bold"),
+            bg="#224422", fg="#00ff00", padx=10, pady=5
+        )
+        self.battery_label.pack(side="right")
 
         # Kamera-Anzeige
         self.video_frame = tk.Label(self.root, bg="#000000")
@@ -315,17 +449,132 @@ class KIAssistenzApp:
         self.btn_cancel = tk.Button(self.save_btn_frame, text="✕", font=button_font, bg="#666666", fg="white", relief="flat", command=self._wake_up)
         self.btn_cancel.pack(side="left", padx=10)
 
+        # Untere Leiste: links Benutzer-Modus, rechts Beenden (+ Taster-Hinweis)
+        bottom_bar = tk.Frame(self.root, bg=self.BG_COLOR)
+        bottom_bar.pack(side="bottom", fill="x")
+
+        # Benutzer-Modus unten links
         tk.Button(
-            self.root, text="✕ Beenden", command=self.beenden,
+            bottom_bar, text="👤 Benutzer-Modus", command=self._open_user_mode,
+            bg="#2a2a4e", fg="white", font=("Helvetica", 11, "bold"),
+            relief="flat", padx=12, pady=5
+        ).pack(side="left", anchor="sw", padx=10, pady=5)
+
+        # Beenden + Hinweis unten rechts
+        right_box = tk.Frame(bottom_bar, bg=self.BG_COLOR)
+        right_box.pack(side="right", anchor="se")
+        tk.Button(
+            right_box, text="✕ Beenden", command=self.beenden,
             bg="#333333", fg="white", font=("Helvetica", 10), relief="flat", padx=10, pady=3
-        ).pack(side="bottom", anchor="se", padx=10, pady=5)
+        ).pack(anchor="e", padx=10, pady=(5, 0))
+
+        # Hinweis zum Beenden über den physischen Taster (Text wird in
+        # _taster_einrichten gesetzt, sobald der Taster erkannt wurde)
+        self.beenden_hint_label = tk.Label(
+            right_box, text="", font=("Helvetica", 10),
+            bg=self.BG_COLOR, fg="#888888"
+        )
+        self.beenden_hint_label.pack(anchor="e", padx=12, pady=(0, 4))
+
+    # ── STROMVERSORGUNG ÜBERWACHEN ───────────────────────────
+    def _pruefe_stromversorgung(self):
+        """Überprüft das System auf Unterspannung oder liest I2C-Daten."""
+        spannung_kritisch = False
+        prozent_text = ""
+
+        if I2C_AVAILABLE:
+            try:
+                bus = smbus.SMBus(1)
+                raw_data = bus.read_word_data(0x41, 0x02)
+                prozent = (raw_data & 0xFF) 
+                if 0 <= prozent <= 100:
+                    prozent_text = f" ({prozent}%)"
+                    if prozent < 20: spannung_kritisch = True
+            except Exception:
+                pass
+
+        if prozent_text == "":
+            try:
+                with os.popen("vcgencmd get_throttled") as f:
+                    output = f.read().strip()
+                if "0x0" not in output and output != "":
+                    spannung_kritisch = True
+            except Exception:
+                pass
+
+        if spannung_kritisch:
+            self.battery_label.config(text=f"⚠️ Akku schwach!{prozent_text}", bg="#ff3333", fg="white")
+            aktuelles_bg = self.battery_label.cget("bg")
+            neues_bg = "#1a1a2e" if aktuelles_bg == "#ff3333" else "#ff3333"
+            self.battery_label.config(bg=neues_bg)
+        else:
+            self.battery_label.config(text=f"🔌 Strom: OK{prozent_text}", bg="#224422", fg="#00ff00")
+
+        self.root.after(5000, self._pruefe_stromversorgung)
+
+    # ── PHYSISCHER TASTER (GPIO17) ───────────────────────────
+    def _taster_einrichten(self):
+        """Bindet den Arcade-Taster an GPIO17 an. Ein Tastendruck löst
+        dieselbe Aktion aus wie das Tippen auf den Bildschirm-Button."""
+        if not GPIO_AVAILABLE:
+            print("[Taster] gpiozero nicht verfügbar – nur Bildschirm-Bedienung aktiv.")
+            return
+        try:
+            self._phys_button = GPIOButton(
+                TASTER_PIN, pull_up=True, bounce_time=TASTER_BOUNCE_S,
+                hold_time=TASTER_HOLD_S
+            )
+            self._phys_button.when_pressed = self._taster_gedrueckt
+            self._phys_button.when_released = self._taster_losgelassen
+            # Taster 4 s gedrückt halten → Programm beenden
+            self._phys_button.when_held = self._taster_gehalten
+            print(f"[Taster] Aktiv an GPIO{TASTER_PIN} "
+                  f"(Halten {TASTER_HOLD_S}s = Beenden).")
+            self.beenden_hint_label.config(
+                text=f"zum Beenden Taster für {TASTER_HOLD_S} s halten"
+            )
+        except Exception as e:
+            self._phys_button = None
+            print(f"[Taster] GPIO-Initialisierung fehlgeschlagen: {e}")
+
+    # gpiozero ruft diese Callbacks aus einem eigenen Thread auf.
+    # Tkinter ist nicht thread-sicher → alle UI-Aktionen müssen über
+    # root.after(0, ...) in den Tk-Hauptthread geholt werden.
+    def _taster_gedrueckt(self):
+        self.root.after(0, self._taster_druck_verarbeiten)
+
+    def _taster_losgelassen(self):
+        self.root.after(0, self._on_button_released)
+
+    def _taster_gehalten(self):
+        """Wird nach TASTER_HOLD_S Dauerdruck ausgelöst → Programm beenden."""
+        self._phys_last_press = None
+        self.root.after(0, self.beenden)
+
+    def _taster_druck_verarbeiten(self):
+        """Bildet Einzel- und Doppeldruck des physischen Tasters exakt auf
+        Einzel- und Doppeltipp des Bildschirm-Buttons ab."""
+        jetzt = time.monotonic()
+        if (self._phys_last_press is not None and
+                (jetzt - self._phys_last_press) * 1000 < DOUBLE_PRESS_MS):
+            # Zweiter Druck innerhalb des Zeitfensters → wie Doppeltipp
+            self._phys_last_press = None
+            self.btn_canvas.itemconfig(self.btn_circle, fill=self.BTN_PRESSED)
+            self._on_double_click()
+        else:
+            # Erster Druck → wie einfacher Tipp (geplanter Einzelklick,
+            # der bei einem zweiten Druck noch zum Doppelklick werden kann)
+            self._phys_last_press = jetzt
+            self._on_button_pressed()
 
     # ── Eingabe-Handling ────────────────────────────────────
     def _on_button_pressed(self, event=None):
         self.btn_canvas.itemconfig(self.btn_circle, fill=self.BTN_PRESSED)
         if self._click_pending is not None:
             self.root.after_cancel(self._click_pending)
-        self._click_pending = self.root.after(350, self._handle_single_click)
+        # Einzelaktion erst nach Ablauf des Doppeldruck-Fensters auslösen,
+        # damit ein Doppeltipp/-druck (Live-Erkennung) Vorrang hat.
+        self._click_pending = self.root.after(SINGLE_CLICK_MS, self._handle_single_click)
 
     def _on_button_released(self, event=None):
         if self.state == State.SLEEP:
@@ -339,6 +588,9 @@ class KIAssistenzApp:
             self._click_pending = None
         if self.state == State.RESULT and self._last_unrecognized:
             self._enter_save_choose()
+        elif self.state == State.READY:
+            # Doppeltipp im Bereitschaftszustand → Live-Erkennung starten
+            self._start_live()
 
     def _handle_single_click(self):
         self._click_pending = None
@@ -348,11 +600,15 @@ class KIAssistenzApp:
             self._capture_and_recognize()
         elif self.state == State.RESULT:
             self._wake_up()
+        elif self.state == State.LIVE:
+            # Einzeltipp in der Live-Erkennung → beenden, zurück zu Bereit
+            self._stop_live()
 
     # ── Zustände ────────────────────────────────────────────
     def _enter_sleep(self):
         self.state = State.SLEEP
         self._stop_preview()
+        self._cancel_live()
         self._cancel_sleep_timer()
         schwarz = ImageTk.PhotoImage(Image.new("RGB", (640, 480), (0, 0, 0)))
         self.video_frame.configure(image=schwarz)
@@ -371,8 +627,8 @@ class KIAssistenzApp:
             self.main_btn_frame.pack(pady=10, expand=True)
         for widget in self.result_text_frame.winfo_children():
             if widget != self.status_label: widget.destroy()
-        self.status_label.config(text="System bereit – Aufnehmen drücken", fg=self.NAME_COLOR)
-        self.hint_label.config(text="")
+        self.status_label.config(text="System bereit", fg=self.NAME_COLOR)
+        self.hint_label.config(text="1× tippen: Aufnehmen   ·   2× tippen: Live-Erkennung")
         self.btn_canvas.itemconfig(self.btn_circle, fill=self.BTN_COLOR)
         self._start_preview()
         self._restart_sleep_timer()
@@ -560,6 +816,96 @@ class KIAssistenzApp:
             self.root.after_cancel(self._preview_job)
             self._preview_job = None
 
+    # ── LIVE-ERKENNUNG ──────────────────────────────────────
+    def _start_live(self):
+        """Startet die kontinuierliche Erkennung im Live-Videobild.
+        (Doppeltipp / Doppeldruck aus dem Bereitschaftszustand.)"""
+        self.state = State.LIVE
+        self._stop_preview()
+        self._cancel_sleep_timer()
+        self._live_running = True
+        self._live_busy = False
+        self._live_detektionen = None
+        for widget in self.result_text_frame.winfo_children():
+            if widget != self.status_label: widget.destroy()
+        self.status_label.config(text="🔴 Live-Erkennung aktiv", fg="#ff5555")
+        self.hint_label.config(text="1× tippen zum Beenden")
+        # Im Live-Modus KEIN Sleep-Timer – das Gerät bleibt aktiv, solange
+        # die Live-Erkennung läuft. Der Sleep-Timer wird erst beim Verlassen
+        # (zurück in den Bereitschaftszustand) wieder gestartet.
+        self._cancel_sleep_timer()
+        self._live_loop()
+
+    def _live_loop(self):
+        if self.state != State.LIVE or not self._live_running:
+            return
+        bild = self.kamera.capture_frame()
+        # Erkennung läuft im Hintergrund-Thread, damit das Video flüssig bleibt;
+        # immer nur eine Erkennung gleichzeitig.
+        if not self._live_busy:
+            self._live_busy = True
+            threading.Thread(
+                target=self._live_erkennung, args=(bild.copy(),), daemon=True
+            ).start()
+        anzeige = self._zeichne_overlay(bild)
+        photo = ImageTk.PhotoImage(anzeige)
+        self.video_frame.configure(image=photo)
+        self.video_frame.image = photo
+        self._live_job = self.root.after(LIVE_INTERVAL_MS, self._live_loop)
+
+    def _live_erkennung(self, bild):
+        try:
+            gesichter = self.erkennung.erkenne(bild)
+            objekte = self.objekt_erkennung.erkenne(bild)
+            self._live_detektionen = (gesichter, objekte, bild.width, bild.height)
+        except Exception:
+            pass
+        finally:
+            self._live_busy = False
+
+    def _zeichne_overlay(self, bild):
+        """Skaliert das Kamerabild auf 640×480 und zeichnet die zuletzt
+        gefundenen Gesichter/Objekte als farbige Rahmen darüber."""
+        breite, hoehe = 640, 480
+        anzeige = bild.resize((breite, hoehe), Image.LANCZOS)
+        det = self._live_detektionen
+        if not det:
+            return anzeige
+
+        gesichter, objekte, orig_b, orig_h = det
+        scale_x, scale_y = breite / orig_b, hoehe / orig_h
+        draw = ImageDraw.Draw(anzeige)
+
+        if self._overlay_font is None:
+            try:
+                self._overlay_font = ImageFont.truetype("DejaVuSans-Bold.ttf", 18)
+            except IOError:
+                self._overlay_font = ImageFont.load_default()
+        schrift = self._overlay_font
+
+        for name, (top, right, bottom, left), farbe in gesichter:
+            t, r, b, l = int(top * scale_y), int(right * scale_x), int(bottom * scale_y), int(left * scale_x)
+            draw.rectangle([l, t, r, b], outline=farbe, width=4)
+            draw.text((l + 4, t + 4), name, fill=farbe, font=schrift)
+
+        for name, (xmin, ymin, xmax, ymax), farbe in objekte:
+            x1, y1, x2, y2 = int(xmin * scale_x), int(ymin * scale_y), int(xmax * scale_x), int(ymax * scale_y)
+            draw.rectangle([x1, y1, x2, y2], outline=farbe, width=4)
+            draw.text((x1 + 4, y1 + 4), name, fill=farbe, font=schrift)
+
+        return anzeige
+
+    def _cancel_live(self):
+        self._live_running = False
+        if self._live_job is not None:
+            self.root.after_cancel(self._live_job)
+            self._live_job = None
+
+    def _stop_live(self):
+        """Beendet die Live-Erkennung und kehrt in den Bereitschaftszustand zurück."""
+        self._cancel_live()
+        self._wake_up()
+
     def _restart_sleep_timer(self):
         self._cancel_sleep_timer()
         self._sleep_timer_id = self.root.after(SLEEP_TIMEOUT_MS, self._enter_sleep)
@@ -569,9 +915,61 @@ class KIAssistenzApp:
             self.root.after_cancel(self._sleep_timer_id)
             self._sleep_timer_id = None
 
+    # ── BENUTZER-MODUS ──────────────────────────────────────
+    def _open_user_mode(self):
+        """Öffnet den Benutzer-Modus (Button unten links). Das Hauptprogramm
+        pausiert dabei seine eigenen Kamera-Schleifen und übergibt Kamera und
+        Erkennung an das Benutzer-Modus-Fenster, damit es keinen Kamerakonflikt
+        gibt."""
+        if self._user_mode is not None:
+            return
+        # Laufende Schleifen des Hauptprogramms anhalten
+        self._cancel_live()
+        self._stop_preview()
+        self._cancel_sleep_timer()
+        self.state = State.SLEEP
+
+        try:
+            import user_mode
+        except Exception as e:
+            print(f"[Benutzer-Modus] konnte nicht geladen werden: {e}")
+            self._enter_sleep()
+            return
+
+        try:
+            self._user_mode = user_mode.UserMode(
+                self.root, self.kamera, self.erkennung, self.objekt_erkennung,
+                on_close=self._user_mode_geschlossen
+            )
+        except Exception as e:
+            print(f"[Benutzer-Modus] Start fehlgeschlagen: {e}")
+            self._user_mode = None
+            self._enter_sleep()
+
+    def _user_mode_geschlossen(self):
+        """Wird aufgerufen, wenn das Benutzer-Modus-Fenster geschlossen wird."""
+        self._user_mode = None
+        # Eventuell neu hinzugefügte Personen-Fotos sofort übernehmen
+        try:
+            self.erkennung._lade_bekannte_personen()
+        except Exception:
+            pass
+        # Neu vergebene Objekt-Labels sofort übernehmen
+        try:
+            self.objekt_erkennung._lade_labels()
+        except Exception:
+            pass
+        self._enter_sleep()
+
     def beenden(self):
         self._cancel_sleep_timer()
         self._stop_preview()
+        self._cancel_live()
+        if self._phys_button is not None:
+            try:
+                self._phys_button.close()
+            except Exception:
+                pass
         self.kamera.stop()
         self.root.destroy()
 

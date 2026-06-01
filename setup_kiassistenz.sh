@@ -15,7 +15,7 @@ echo "Desktop:     $DESKTOP"
 echo ""
 
 # ── Schritt 1: Dateien prüfen ───────────────────────────────
-echo "[1/3] Pruefe Dateien ..."
+echo "[1/4] Pruefe Dateien ..."
 MISSING=0
 
 for FILE in "KIAssistenz.py" "kiassistenz_logo.png"; do
@@ -42,7 +42,7 @@ fi
 
 # ── Schritt 2: Dateien ausfuehrbar machen ───────────────────
 echo ""
-echo "[2/3] Mache Dateien ausfuehrbar ..."
+echo "[2/4] Mache Dateien ausfuehrbar ..."
 chmod +x "$YOLO_DIR/KIAssistenz.py"
 chmod 755 "$DESKTOP/KIAssistenz.desktop"
 echo "  chmod +x  $YOLO_DIR/KIAssistenz.py"
@@ -50,7 +50,7 @@ echo "  chmod 755 $DESKTOP/KIAssistenz.desktop"
 
 # ── Schritt 3: Launcher trusten ─────────────────────────────
 echo ""
-echo "[3/3] Trust Launcher ..."
+echo "[3/4] Trust Launcher ..."
 
 # Methode A: gio (GNOME)
 if command -v gio > /dev/null 2>&1; then
@@ -87,13 +87,46 @@ EOF
     echo "  PCManFM config neu angelegt: $NEW_CONF_DIR/pcmanfm.conf"
 fi
 
+# ── Schritt 4: Autostart nach dem Hochfahren einrichten ──────
+echo ""
+echo "[4/4] Richte Autostart ein ..."
+
+AUTOSTART_DIR="$HOME/.config/autostart"
+mkdir -p "$AUTOSTART_DIR"
+
+# Bevorzugt die mitgelieferte Autostart-Datei verwenden, sonst erzeugen
+if [ -f "$YOLO_DIR/KIAssistenz-autostart.desktop" ]; then
+    cp "$YOLO_DIR/KIAssistenz-autostart.desktop" "$AUTOSTART_DIR/KIAssistenz.desktop"
+    echo "  Autostart-Datei kopiert nach: $AUTOSTART_DIR/KIAssistenz.desktop"
+else
+    cat > "$AUTOSTART_DIR/KIAssistenz.desktop" << EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=KIAssistenz
+Comment=KI-Assistenz fuer Demenzerkrankte – Autostart
+Exec=/usr/bin/python3 $YOLO_DIR/KIAssistenz.py
+Path=$YOLO_DIR
+Icon=$YOLO_DIR/kiassistenz_logo.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+Hidden=false
+X-GNOME-Autostart-enabled=true
+EOF
+    echo "  Autostart-Datei erzeugt: $AUTOSTART_DIR/KIAssistenz.desktop"
+fi
+chmod 644 "$AUTOSTART_DIR/KIAssistenz.desktop"
+
 echo ""
 echo "════════════════════════════════════════════════════════════"
 echo "  Setup fertig!"
 echo ""
-echo "  WICHTIG: Einmal neu starten oder ab- und anmelden,"
-echo "  damit PCManFM die neue Einstellung uebernimmt:"
-echo "      sudo reboot"
+echo "  Die App startet ab jetzt automatisch nach dem Hochfahren."
+echo "  Voraussetzung: Automatische Anmeldung (Autologin) ist aktiv,"
+echo "  sonst bleibt der Pi beim Passwort-/Login-Bildschirm stehen."
+echo "  Autologin aktivieren:  sudo raspi-config nonint do_boot_behaviour B4"
 echo ""
-echo "  Danach: Doppelklick auf das KIAssistenz-Icon."
+echo "  WICHTIG: Einmal neu starten:"
+echo "      sudo reboot"
 echo "════════════════════════════════════════════════════════════"
